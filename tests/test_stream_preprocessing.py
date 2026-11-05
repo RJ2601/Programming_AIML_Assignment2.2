@@ -5,8 +5,12 @@ import pytest
  
 from numcompute import preprocessing as batch
 from numcompute.pipeline import NotFittedError
-from numcompute_stream.preprocessing import MinMaxScaler, StandardScaler
- 
+from numcompute_stream.preprocessing import (
+    MinMaxScaler,
+    OneHotEncoder,
+    SimpleImputer,
+    StandardScaler,
+) 
  
 def _chunks(X, n):
     return np.array_split(X, n)
@@ -91,6 +95,84 @@ def test_minmax_constant_chunk_and_bad_range():
     np.testing.assert_array_equal(mm.transform([[3.0]]), [[0.0]])  # lower bound, no 0/0
     with pytest.raises(ValueError, match="feature_range"):
         MinMaxScaler(feature_range=(1, 0)).partial_fit([[1.0]])
+
+# -------------------------------------------------------------- SimpleImputer
+
+
+def test_imputer_mean_updates_across_chunks():
+    imp = SimpleImputer(strategy="mean")
+    imp.partial_fit([[1.0, np.nan], [np.nan, 4.0]])
+    np.testing.assert_allclose(imp.statistics_, [1.0, 4.0])
+    imp.partial_fit([[5.0, 8.0]])
+    np.testing.assert_allclose(imp.statistics_, [3.0, 6.0])
+    np.testing.assert_allclose(imp.transform([[np.nan, np.nan]]), [[3.0, 6.0]])
+
+
+def test_imputer_column_missing_so_far_stays_missing_until_seen():
+    imp = SimpleImputer(strategy="mean").partial_fit([[1.0, np.nan], [2.0, np.nan]])
+    out = imp.transform([[np.nan, np.nan]])
+    assert out[0, 0] == 1.5 and np.isnan(out[0, 1])
+    imp.partial_fit([[3.0, 10.0]])
+    np.testing.assert_allclose(imp.transform([[np.nan, np.nan]]), [[2.0, 10.0]])
+
+
+def test_imputer_most_frequent_streams_counts_and_ties():
+    imp = SimpleImputer(strategy="most_frequent", missing_values="")
+    imp.partial_fit(np.array([["a"], ["b"], [""]]))
+    assert imp.statistics_[0] == "a"  # a/b tie -> smallest
+    imp.partial_fit(np.array([["b"], ["b"]]))
+    assert imp.statistics_[0] == "b"  # counts carried over: a=1, b=3
+    assert imp.transform(np.array([[""]]))[0, 0] == "b"
+
+
+def test_imputer_matches_batch_and_rejects_streaming_median():
+    X = np.random.default_rng(42).random((200, 3))
+    X[::7, 1] = np.nan
+    stream = SimpleImputer(strategy="mean")
+    for chunk in np.array_split(X, 4):
+        stream.partial_fit(chunk)
+    ref = batch.SimpleImputer(strategy="mean").fit(X)
+    np.testing.assert_allclose(stream.statistics_, ref.statistics_)
+    with pytest.raises(ValueError, match="median"):
+        SimpleImputer(strategy="median").partial_fit(X)
+    np.testing.assert_allclose(  # batch median still works through fit
+        SimpleImputer(strategy="median").fit(X).statistics_,
+        batch.SimpleImputer(strategy="median").fit(X).statistics_,
+    )
+
+
+# OneHotEncoder
+
+
+def test_encoder_appends_new_categories_without_moving_old_columns():
+    enc = OneHotEncoder()
+    enc.partial_fit(np.array([["red", "S"], ["blue", "M"]]))
+    before = enc.transform(np.array([["red", "M"]]))
+    enc.partial_fit(np.array([["green", "L"], ["red", "S"]]))
+    assert enc.categories_[0].tolist() == ["blue", "red", "green"]
+    assert enc.categories_[1].tolist() == ["M", "S", "L"]
+    after = enc.transform(np.array([["red", "M"]]))
+    # old columns keep their meaning; new ones are added at the end of each block
+    np.testing.assert_array_equal(after[0, [0, 1, 3, 4]], before[0])
+    assert enc.n_output_features_ == 6
+
+
+def test_encoder_unknown_category_handling():
+    enc = OneHotEncoder(handle_unknown="ignore").partial_fit([[1], [2]])
+    np.testing.assert_array_equal(enc.transform([[3]]), [[0.0, 0.0]])
+    strict = OneHotEncoder().partial_fit([[1], [2]])
+    with pytest.raises(ValueError, match="unseen"):
+        strict.transform([[3]])
+
+
+def test_encoder_fit_resets_and_validates():
+    enc = OneHotEncoder().partial_fit([["x"], ["y"]])
+    enc.fit([["b"], ["a"]])
+    assert enc.categories_[0].tolist() == ["a", "b"]
+    with pytest.raises(ValueError, match="features"):
+        enc.partial_fit([["a", "b"]])
+    with pytest.raises(ValueError, match="NaN"):
+        OneHotEncoder().partial_fit(np.array([[np.nan]]))
  
 
 
