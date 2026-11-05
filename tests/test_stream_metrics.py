@@ -5,7 +5,9 @@ import pytest
 
 from numcompute import metrics as batch
 from numcompute_stream.metrics import (
+    RollingMetric,
     StreamingAccuracy,
+    StreamingAUC,
     StreamingConfusionMatrix,
     StreamingF1,
     StreamingPrecision,
@@ -96,3 +98,68 @@ def test_metric_errors():
         StreamingAccuracy().update([0, 1], [0, 1]).update(["a"], ["a"])
     with pytest.raises(ValueError, match="pos_label"):
         StreamingF1().update(["a", "b"], ["a", "b"]).result()
+
+
+# ---------------------------------------------------------------- StreamingAUC
+
+
+def test_streaming_auc_equals_batch_roc_auc_with_ties():
+    rng = np.random.default_rng(42)
+    y = rng.integers(0, 2, size=600)
+    score = np.round(np.clip(0.3 * y + rng.random(600) * 0.7, 0, 1), 2)  # many ties
+    auc = StreamingAUC()
+    for t, s in zip(np.array_split(y, 6), np.array_split(score, 6)):
+        auc.update(t, s)
+    fpr, tpr, _ = batch.roc_curve(y, score)
+    assert auc.result() == pytest.approx(batch.auc(fpr, tpr))
+    s_fpr, s_tpr, _ = auc.roc_curve()
+    np.testing.assert_allclose(s_fpr, fpr)
+    np.testing.assert_allclose(s_tpr, tpr)
+    assert auc.n_positive_ + auc.n_negative_ == 600
+
+
+def test_streaming_auc_one_class_so_far_and_string_labels():
+    auc = StreamingAUC(pos_label="yes").update(["yes", "yes"], [0.9, 0.2])
+    with pytest.warns(UndefinedMetricWarning, match="no negative"):
+        assert np.isnan(auc.result())
+    auc.update(["no"], [0.1])
+    assert auc.result() == 1.0
+
+
+def test_streaming_auc_decimals_bounds_memory_and_errors():
+    auc = StreamingAUC(decimals=1).update([0, 1, 0, 1], [0.11, 0.12, 0.13, 0.91])
+    assert auc._scores.shape[0] == 2  # 0.11, 0.12, 0.13 all round to 0.1
+    with pytest.raises(ValueError, match="binary"):
+        StreamingAUC().update([0, 1, 2], [0.1, 0.2, 0.3])
+    with pytest.raises(ValueError, match="NaN"):
+        StreamingAUC().update([0, 1], [0.1, np.nan])
+    with pytest.raises(ValueError, match="no samples"):
+        StreamingAUC().result()
+
+
+#  RollingMetric
+
+
+def test_rolling_metric_forgets_old_chunks():
+    rolling = RollingMetric(StreamingAccuracy, window=2)
+    cumulative = StreamingAccuracy()
+    for t, p in [([1, 1], [1, 1]), ([1, 1], [0, 0]), ([1, 1], [0, 0])]:
+        rolling.update(t, p)
+        cumulative.update(t, p)
+    assert rolling.result() == 0.0  # only the last two (wrong) chunks
+    assert cumulative.result() == pytest.approx(1 / 3)
+    assert rolling.n_chunks_ == 2
+
+
+def test_rolling_metric_with_kwargs_auc_and_errors():
+    rolling = RollingMetric(StreamingF1, window=3, average="macro")
+    rolling.update([0, 1, 2], [0, 1, 2])
+    assert rolling.result() == 1.0
+    rolling_auc = RollingMetric(StreamingAUC, window=1).update([0, 1], [0.2, 0.8])
+    assert rolling_auc.result() == 1.0
+    with pytest.raises(ValueError, match="window"):
+        RollingMetric(StreamingAccuracy, window=0)
+    with pytest.raises(TypeError, match="callable"):
+        RollingMetric("accuracy", window=2)
+    with pytest.raises(ValueError, match="no chunks"):
+        RollingMetric(StreamingAccuracy, window=2).result()
