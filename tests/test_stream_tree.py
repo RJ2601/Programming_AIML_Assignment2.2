@@ -1,0 +1,92 @@
+"""Tests for numcompute_stream.tree."""
+
+import numpy as np
+import pytest
+
+from numcompute_stream.tree import best_split, entropy, gini
+
+
+def _loop_best_split(X, y, k, criterion):
+    """Slow reference: score every feature and every midpoint with plain loops."""
+    imp = gini if criterion == "gini" else entropy
+    parent, n = imp(y), len(y)
+    best = (None, None, 1e-12)
+    for f in range(X.shape[1]):
+        values = np.unique(X[:, f])
+        for a, b in zip(values[:-1], values[1:]):
+            t = a / 2 + b / 2
+            mask = X[:, f] <= t
+            gain = parent - (mask.sum() * imp(y[mask]) + (~mask).sum() * imp(y[~mask])) / n
+            if gain > best[2] + 1e-12:
+                best = (f, t, gain)
+    return best
+
+
+#  impurity
+
+
+def test_gini_and_entropy_known_values():
+    assert gini([0, 0, 1, 1]) == 0.5 and entropy([0, 0, 1, 1]) == 1.0
+    assert gini([2, 2, 2]) == 0.0 and entropy([2, 2, 2]) == 0.0
+    assert gini([0, 1, 2]) == pytest.approx(2 / 3)
+    assert entropy([0, 1, 2, 3]) == pytest.approx(2.0)
+    assert gini([]) == 0.0 and entropy([]) == 0.0
+
+
+def test_impurity_rejects_bad_labels():
+    with pytest.raises(ValueError, match="integer class codes"):
+        gini([0.5, 1.0])
+    with pytest.raises(ValueError, match="1-D"):
+        entropy([[0, 1]])
+
+
+#  best_split
+
+
+def test_best_split_finds_obvious_threshold():
+    X = np.array([[1.0, 5.0], [2.0, 5.0], [8.0, 5.0], [9.0, 5.0]])
+    split = best_split(X, np.array([0, 0, 1, 1]), 2)
+    assert split["feature"] == 0 and split["threshold"] == 5.0
+    assert split["gain"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("criterion", ["gini", "entropy"])
+def test_vectorised_split_matches_loop_reference(criterion):
+    rng = np.random.default_rng(42)
+    X = np.round(rng.normal(size=(120, 4)), 1)  # rounding creates tied values
+    y = (X[:, 2] + 0.3 * rng.normal(size=120) > 0).astype(int) + (X[:, 0] > 1)
+    split = best_split(X, y, 3, criterion)
+    f, t, gain = _loop_best_split(X, y, 3, criterion)
+    assert (split["feature"], split["threshold"]) == (f, t)
+    assert split["gain"] == pytest.approx(gain)
+
+
+def test_ties_pick_lowest_feature_then_lowest_threshold():
+    X = np.array([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])  # both columns identical
+    split = best_split(X, np.array([0, 1, 0, 1]), 2)
+    assert split["feature"] == 0
+    assert split["threshold"] == 0.5  # first of several equally good thresholds
+
+
+def test_no_split_for_pure_constant_or_tiny_nodes():
+    assert best_split(np.array([[1.0], [2.0]]), np.array([1, 1]), 2) is None  # pure
+    assert best_split(np.array([[3.0], [3.0]]), np.array([0, 1]), 2) is None  # constant
+    assert best_split(np.array([[3.0]]), np.array([0]), 2) is None  # one sample
+
+
+def test_missing_values_go_to_the_better_side():
+    X = np.array([[1.0], [2.0], [np.nan], [8.0], [9.0], [np.nan]])
+    y = np.array([0, 0, 1, 1, 1, 1])  # the NaN rows are class 1, like the high values
+    split = best_split(X, y, 2)
+    assert split["threshold"] == 5.0 and split["missing_left"] is False
+    assert split["gain"] == pytest.approx(gini(y))  # a perfect split
+
+
+def test_max_features_subset_and_errors():
+    X = np.array([[1.0, 0.0], [2.0, 1.0], [8.0, 0.0], [9.0, 1.0]])
+    y = np.array([0, 0, 1, 1])
+    assert best_split(X, y, 2, features=[1]) is None  # column 1 carries no signal
+    with pytest.raises(ValueError, match="criterion"):
+        best_split(X, y, 2, criterion="log_loss")
+    with pytest.raises(ValueError, match="must be"):
+        best_split(X, y[:3], 2)
