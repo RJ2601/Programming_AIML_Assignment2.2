@@ -24,7 +24,10 @@ The only Python loop runs over features.
 
 import numpy as np
 
-__all__ = ["gini", "entropy", "best_split"]
+from numcompute.pipeline import BaseEstimator
+from numcompute.utils import check_array, check_labels, check_same_length
+
+__all__ = ["gini", "entropy", "best_split", "DecisionTreeClassifier"]
 
 _CRITERIA = ("gini", "entropy")
 
@@ -245,3 +248,253 @@ def best_split(X, y, n_classes, criterion="gini", features=None):
                 "missing_left": bool(options[0][i] >= options[1][i]),
             }
     return best
+
+
+# Decision tree classifier
+
+def _check_positive_int(value, name, minimum, allow_none=False):
+    if value is None and allow_none:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}; got {value!r}")
+    return int(value)
+
+
+class DecisionTreeClassifier(BaseEstimator):
+    """Classification tree built from scratch with NumPy.
+
+    The tree is grown top-down with :func:`best_split`. A node becomes a leaf
+    when any stop rule fires: it is pure, it reached ``max_depth``, it has
+    fewer than ``min_samples_split`` samples, or no split improves impurity.
+
+    The fitted tree is stored as flat arrays (one entry per node) instead of
+    linked node objects, so ``predict`` can move every row down the tree at
+    the same time: the only loop is over depth levels, not over rows.
+
+    Parameters
+    ----------
+    max_depth : int or None, default None
+        Maximum depth (the root is depth 0). None grows until the leaves are
+        pure or too small.
+    min_samples_split : int, default 2
+        A node needs at least this many samples to be split.
+    max_features : int, float, {'sqrt', 'log2'} or None, default None
+        Features tried at each split: an int count, a float fraction of all
+        features, sqrt/log2 of the feature count, or all features (None).
+        The subset is drawn at random per node using ``random_state``.
+    criterion : {'gini', 'entropy'}, default 'gini'
+        Impurity measure.
+    random_state : int or None, default None
+        Seed for the ``max_features`` sampling, for reproducible trees.
+
+    Attributes
+    ----------
+    classes_ : ndarray, shape (n_classes,)
+        Sorted class labels (any label type).
+    n_features_in_ : int
+    n_nodes_ : int
+    depth_ : int
+        Depth of the deepest leaf.
+    feature_ : ndarray of int, shape (n_nodes,)
+        Feature tested at each node; -1 for leaves.
+    threshold_ : ndarray of float, shape (n_nodes,)
+        Rows with ``x[feature] <= threshold`` go left.
+    missing_left_ : ndarray of bool, shape (n_nodes,)
+        Where rows with a NaN in the tested feature go.
+    children_left_, children_right_ : ndarray of int, shape (n_nodes,)
+        Child node ids; -1 for leaves.
+    value_ : ndarray of float, shape (n_nodes, n_classes)
+        Training class counts reaching each node.
+
+    Raises
+    ------
+    ValueError
+        Invalid hyperparameters, empty or mismatched X/y, infinite values, or
+        a feature-count mismatch at predict time.
+    NotFittedError
+        If ``predict`` is called before the tree has been trained.
+
+    Complexity
+    ----------
+    ``fit``: about O(m * n log n * depth) for m tried features and n samples.
+    ``predict``: O(n * depth) time, O(n) extra space.
+
+    Examples
+    --------
+    >>> X = np.array([[1.0], [2.0], [8.0], [9.0]])
+    >>> tree = DecisionTreeClassifier(max_depth=2).fit(X, ["no", "no", "yes", "yes"])
+    >>> tree.predict([[0.0], [10.0]])
+    array(['no', 'yes'], dtype='<U3')
+    >>> tree.n_nodes_, tree.depth_
+    (3, 1)
+    """
+
+    def __init__(self, max_depth=None, min_samples_split=2, max_features=None,
+                 criterion="gini", random_state=None):
+        self.max_depth = max_depth
+        self.min_samples_split = min_samples_split
+        self.max_features = max_features
+        self.criterion = criterion
+        self.random_state = random_state
+
+    #  validation
+
+    def _validate_params(self):
+        _check_positive_int(self.max_depth, "max_depth", 0, allow_none=True)
+        _check_positive_int(self.min_samples_split, "min_samples_split", 2)
+        if self.criterion not in _CRITERIA:
+            raise ValueError(f"criterion must be one of {_CRITERIA}; got {self.criterion!r}")
+
+    def _n_features_to_try(self, d):
+        mf = self.max_features
+        if mf is None:
+            return d
+        if mf == "sqrt":
+            return max(1, int(np.sqrt(d)))
+        if mf == "log2":
+            return max(1, int(np.log2(d))) if d > 1 else 1
+        if isinstance(mf, (float, np.floating)) and not isinstance(mf, bool):
+            if not 0.0 < mf <= 1.0:
+                raise ValueError(f"max_features as a float must be in (0, 1]; got {mf}")
+            return max(1, int(mf * d))
+        if isinstance(mf, (int, np.integer)) and not isinstance(mf, bool):
+            if not 1 <= mf <= d:
+                raise ValueError(f"max_features must be between 1 and {d}; got {mf}")
+            return int(mf)
+        raise ValueError(f"max_features must be None, int, float, 'sqrt' or 'log2'; got {mf!r}")
+
+    @staticmethod
+    def _check_X(X):
+        return check_array(X, ensure_2d=True, dtype=np.float64, allow_inf=False)
+
+    #  fit
+
+    def fit(self, X, y):
+        """Train a new tree from scratch on X and y.
+
+        Parameters
+        ----------
+        X : array_like, shape (n_samples, n_features)
+            Numeric features; NaN means missing, infinity is rejected.
+        y : array_like, shape (n_samples,)
+            Class labels (numbers, booleans or strings).
+
+        Returns
+        -------
+        self : DecisionTreeClassifier
+        """
+        self._validate_params()
+        X = self._check_X(X)
+        y = check_labels(y)
+        check_same_length(X, y)
+        if X.shape[0] == 0:
+            raise ValueError("fit needs at least one sample")
+        classes, codes = np.unique(y, return_inverse=True)
+        self._grow(X, codes.ravel(), classes)
+        return self
+
+    def _grow(self, X, codes, classes):
+        """Build the flat node arrays with an explicit stack (depth-first)."""
+        k = classes.shape[0]
+        n_try = self._n_features_to_try(X.shape[1])
+        rng = np.random.default_rng(self.random_state)
+        max_depth = np.inf if self.max_depth is None else self.max_depth
+
+        feature, threshold, missing_left, left, right, value = [], [], [], [], [], []
+
+        def new_node(idx):
+            feature.append(-1)
+            threshold.append(np.nan)
+            missing_left.append(True)
+            left.append(-1)
+            right.append(-1)
+            value.append(np.bincount(codes[idx], minlength=k))
+            return len(feature) - 1
+
+        depth_reached = 0
+        stack = [(new_node(np.arange(X.shape[0])), np.arange(X.shape[0]), 0)]
+        # This loop visits nodes (at most 2n - 1 of them); the work inside each
+        # visit is vectorised.
+        while stack:
+            node, idx, depth = stack.pop()
+            depth_reached = max(depth_reached, depth)
+            if depth >= max_depth or idx.shape[0] < self.min_samples_split:
+                continue
+            if n_try < X.shape[1]:
+                features = np.sort(rng.choice(X.shape[1], size=n_try, replace=False))
+            else:
+                features = None
+            split = best_split(X[idx], codes[idx], k, self.criterion, features)
+            if split is None:
+                continue
+            column = X[idx, split["feature"]]
+            go_left = (column <= split["threshold"]) | (np.isnan(column) & split["missing_left"])
+            feature[node] = split["feature"]
+            threshold[node] = split["threshold"]
+            missing_left[node] = split["missing_left"]
+            left[node] = new_node(idx[go_left])
+            right[node] = new_node(idx[~go_left])
+            stack.append((right[node], idx[~go_left], depth + 1))
+            stack.append((left[node], idx[go_left], depth + 1))
+
+        self.classes_ = classes
+        self.n_features_in_ = X.shape[1]
+        self.feature_ = np.array(feature, dtype=np.int64)
+        self.threshold_ = np.array(threshold, dtype=np.float64)
+        self.missing_left_ = np.array(missing_left, dtype=bool)
+        self.children_left_ = np.array(left, dtype=np.int64)
+        self.children_right_ = np.array(right, dtype=np.int64)
+        self.value_ = np.array(value, dtype=np.float64)
+        self.n_nodes_ = len(feature)
+        self.depth_ = depth_reached
+
+    #  predict
+
+    def _leaves(self, X):
+        """Leaf id reached by every row, moving all rows down level by level."""
+        self._check_is_fitted("feature_")
+        X = self._check_X(X)
+        self._check_n_features(X)
+        node = np.zeros(X.shape[0], dtype=np.int64)
+        rows = np.arange(X.shape[0])
+        for _ in range(self.depth_):  # loop over depth levels, never over rows
+            active = self.feature_[node] >= 0
+            if not active.any():
+                break
+            r, nd = rows[active], node[active]
+            x = X[r, self.feature_[nd]]
+            go_left = (x <= self.threshold_[nd]) | (np.isnan(x) & self.missing_left_[nd])
+            node[active] = np.where(go_left, self.children_left_[nd], self.children_right_[nd])
+        return node
+
+    def predict_proba(self, X):
+        """Class probabilities from the training class counts in each leaf.
+
+        Parameters
+        ----------
+        X : array_like, shape (n_samples, n_features)
+
+        Returns
+        -------
+        proba : ndarray of float64, shape (n_samples, n_classes)
+            Columns follow ``classes_``; each row sums to 1.
+        """
+        counts = self.value_[self._leaves(X)]
+        return counts / counts.sum(axis=1, keepdims=True)
+
+    def predict(self, X):
+        """Predicted class labels.
+
+        Parameters
+        ----------
+        X : array_like, shape (n_samples, n_features)
+            NaNs follow each node's learnt ``missing_left_`` direction.
+
+        Returns
+        -------
+        y_pred : ndarray, shape (n_samples,)
+            Labels from ``classes_``; a tie in a leaf goes to the class that
+            comes first in ``classes_``.
+        """
+        leaves = self._leaves(X)  # checks fitted state first
+        return self.classes_[np.argmax(self.value_[leaves], axis=1)]

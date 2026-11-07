@@ -3,8 +3,7 @@
 import numpy as np
 import pytest
 
-from numcompute_stream.tree import best_split, entropy, gini
-
+from numcompute_stream.tree import DecisionTreeClassifier, best_split, entropy, gini
 
 def _loop_best_split(X, y, k, criterion):
     """Slow reference: score every feature and every midpoint with plain loops."""
@@ -90,3 +89,90 @@ def test_max_features_subset_and_errors():
         best_split(X, y, 2, criterion="log_loss")
     with pytest.raises(ValueError, match="must be"):
         best_split(X, y[:3], 2)
+
+#  DecisionTreeClassifier
+
+
+def _blobs(n=300, seed=42):
+    rng = np.random.default_rng(seed)
+    y = rng.integers(0, 3, size=n)
+    X = rng.normal(size=(n, 4)) + np.c_[y * 3.0, np.zeros(n), -y * 2.0, np.zeros(n)]
+    return X, y
+
+
+def _predict_one_row_at_a_time(tree, X):
+    """Reference traversal with a Python loop per row."""
+    out = []
+    for x in X:
+        node = 0
+        while tree.feature_[node] >= 0:
+            v = x[tree.feature_[node]]
+            go_left = v <= tree.threshold_[node] or (np.isnan(v) and tree.missing_left_[node])
+            node = tree.children_left_[node] if go_left else tree.children_right_[node]
+        out.append(tree.classes_[np.argmax(tree.value_[node])])
+    return np.array(out)
+
+
+def test_tree_learns_separable_classes():
+    X, y = _blobs()
+    tree = DecisionTreeClassifier().fit(X, y)
+    assert np.mean(tree.predict(X) == y) == 1.0  # unlimited depth fits training data
+    proba = tree.predict_proba(X)
+    assert proba.shape == (300, 3)
+    np.testing.assert_allclose(proba.sum(axis=1), 1.0)
+
+
+def test_vectorised_predict_matches_row_by_row_traversal():
+    X, y = _blobs()
+    tree = DecisionTreeClassifier(max_depth=4).fit(X[:200], y[:200])
+    X_test = X[200:].copy()
+    X_test[::5, 0] = np.nan  # include missing values
+    np.testing.assert_array_equal(tree.predict(X_test), _predict_one_row_at_a_time(tree, X_test))
+
+
+def test_max_depth_and_min_samples_split_limit_the_tree():
+    X, y = _blobs()
+    stump = DecisionTreeClassifier(max_depth=1).fit(X, y)
+    assert stump.depth_ == 1 and stump.n_nodes_ == 3
+    root_only = DecisionTreeClassifier(max_depth=0).fit(X, y)
+    assert root_only.n_nodes_ == 1
+    assert np.all(root_only.predict(X) == np.bincount(y).argmax())
+    big = DecisionTreeClassifier(min_samples_split=1000).fit(X, y)
+    assert big.n_nodes_ == 1  # 300 samples < 1000, so the root is never split
+
+
+def test_max_features_is_reproducible_with_random_state():
+    X, y = _blobs()
+    a = DecisionTreeClassifier(max_features="sqrt", random_state=0).fit(X, y)
+    b = DecisionTreeClassifier(max_features="sqrt", random_state=0).fit(X, y)
+    np.testing.assert_array_equal(a.feature_, b.feature_)
+    np.testing.assert_array_equal(a.threshold_, b.threshold_)
+    assert DecisionTreeClassifier(max_features=0.5).fit(X, y).n_nodes_ > 1
+
+
+def test_string_labels_constant_target_and_noncontiguous_input():
+    X = np.arange(12.0).reshape(6, 2)
+    tree = DecisionTreeClassifier().fit(X[:, ::-1], ["a", "a", "a", "b", "b", "b"])
+    assert tree.predict(X[:, ::-1][[0, 5]]).tolist() == ["a", "b"]
+    same = DecisionTreeClassifier().fit(X, [7, 7, 7, 7, 7, 7])
+    assert same.n_nodes_ == 1 and same.predict([[100.0, 0.0]])[0] == 7
+
+
+def test_tree_errors():
+    from numcompute.pipeline import NotFittedError
+
+    with pytest.raises(NotFittedError):
+        DecisionTreeClassifier().predict([[1.0]])
+    tree = DecisionTreeClassifier().fit([[1.0], [2.0]], [0, 1])
+    with pytest.raises(ValueError, match="features"):
+        tree.predict([[1.0, 2.0]])
+    with pytest.raises(ValueError, match="max_depth"):
+        DecisionTreeClassifier(max_depth=-1).fit([[1.0]], [0])
+    with pytest.raises(ValueError, match="min_samples_split"):
+        DecisionTreeClassifier(min_samples_split=1).fit([[1.0]], [0])
+    with pytest.raises(ValueError, match="max_features"):
+        DecisionTreeClassifier(max_features=5).fit([[1.0, 2.0]], [0])
+    with pytest.raises(ValueError, match="infinite"):
+        DecisionTreeClassifier().fit([[np.inf]], [0])
+    with pytest.raises(ValueError, match="got 2 and 1"):
+        DecisionTreeClassifier().fit([[1.0], [2.0]], [0])
