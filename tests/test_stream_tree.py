@@ -176,3 +176,60 @@ def test_tree_errors():
         DecisionTreeClassifier().fit([[np.inf]], [0])
     with pytest.raises(ValueError, match="got 2 and 1"):
         DecisionTreeClassifier().fit([[1.0], [2.0]], [0])
+
+        #  buffered streaming
+
+
+def test_partial_fit_buffers_until_buffer_size_then_retrains():
+    X, y = _blobs()
+    tree = DecisionTreeClassifier(max_depth=3, buffer_size=100)
+    tree.partial_fit(X[:60], y[:60])
+    assert tree.n_retrains_ == 0 and tree.buffer_count_ == 60
+    tree.partial_fit(X[60:120], y[60:120])  # 120 >= 100 -> retrain, buffer cleared
+    assert tree.n_retrains_ == 1 and tree.buffer_count_ == 0
+    assert len(tree.retrain_seconds_) == 1 and tree.last_retrain_seconds_ >= 0
+
+
+def test_retrain_uses_only_the_buffer_and_equals_fit_on_it():
+    X, y = _blobs()
+    stream = DecisionTreeClassifier(max_depth=3, buffer_size=100)
+    for start in range(0, 200, 50):
+        stream.partial_fit(X[start:start + 50], y[start:start + 50])
+    batch = DecisionTreeClassifier(max_depth=3).fit(X[100:200], y[100:200])  # second buffer
+    np.testing.assert_array_equal(stream.feature_, batch.feature_)
+    np.testing.assert_array_equal(stream.threshold_, batch.threshold_)
+
+
+def test_predict_uses_last_tree_between_retrains():
+    X, y = _blobs()
+    tree = DecisionTreeClassifier(max_depth=2, buffer_size=100).partial_fit(X[:100], y[:100])
+    before = tree.predict(X[200:])
+    tree.partial_fit(X[100:150], y[100:150])  # buffered only, no retrain yet
+    np.testing.assert_array_equal(tree.predict(X[200:]), before)
+
+
+def test_predict_before_first_retrain_and_flush():
+    from numcompute.pipeline import NotFittedError
+
+    tree = DecisionTreeClassifier(buffer_size=1000).partial_fit([[1.0], [9.0]], [0, 1])
+    with pytest.raises(NotFittedError):
+        tree.predict([[2.0]])
+    tree.flush()  # end of stream: train on what is buffered
+    assert tree.n_retrains_ == 1 and tree.predict([[2.0]])[0] == 0
+
+
+def test_partial_fit_edge_cases():
+    tree = DecisionTreeClassifier(buffer_size=2)
+    tree.partial_fit(np.empty((0, 2)), [])  # empty chunk: no-op
+    tree.partial_fit([[np.nan, 1.0], [5.0, 5.0]], ["a", "a"])  # NaN rows, single class
+    assert tree.n_retrains_ == 1 and tree.predict([[0.0, 0.0]])[0] == "a"
+    with pytest.raises(ValueError, match="features"):
+        tree.partial_fit([[1.0, 2.0, 3.0]], ["a"])
+    tree.partial_fit([[1.0, 2.0]], ["a"])
+    with pytest.raises(TypeError, match="all-numeric or all-string"):
+        tree.partial_fit([[1.0, 2.0]], [3])
+    with pytest.raises(ValueError, match="buffer_size"):
+        DecisionTreeClassifier(buffer_size=0).partial_fit([[1.0]], [0])
+    warm = DecisionTreeClassifier(buffer_size=2).fit([[0.0], [1.0]], [0, 1])
+    warm.partial_fit([[2.0], [3.0]], [1, 1])  # partial_fit after fit keeps working
+    assert warm.n_retrains_ == 1

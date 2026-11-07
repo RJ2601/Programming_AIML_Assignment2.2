@@ -22,6 +22,8 @@ cumulative sum, so all thresholds of a feature are scored in one NumPy call.
 The only Python loop runs over features.
 """
 
+import time
+
 import numpy as np
 
 from numcompute.pipeline import BaseEstimator
@@ -285,7 +287,11 @@ class DecisionTreeClassifier(BaseEstimator):
     criterion : {'gini', 'entropy'}, default 'gini'
         Impurity measure.
     random_state : int or None, default None
-        Seed for the ``max_features`` sampling, for reproducible trees.
+        Seed for the ``max_features`` sampling, for reproducible trees
+            buffer_size : int, default 500
+        Used by ``partial_fit``: chunks are buffered until at least this many
+        samples have arrived, then the tree is retrained on the buffer and
+        the buffer is cleared..
 
     Attributes
     ----------
@@ -330,18 +336,20 @@ class DecisionTreeClassifier(BaseEstimator):
     """
 
     def __init__(self, max_depth=None, min_samples_split=2, max_features=None,
-                 criterion="gini", random_state=None):
+                  criterion="gini", random_state=None, buffer_size=500):
         self.max_depth = max_depth
         self.min_samples_split = min_samples_split
         self.max_features = max_features
         self.criterion = criterion
         self.random_state = random_state
+        self.buffer_size = buffer_size
 
     #  validation
 
     def _validate_params(self):
         _check_positive_int(self.max_depth, "max_depth", 0, allow_none=True)
         _check_positive_int(self.min_samples_split, "min_samples_split", 2)
+        _check_positive_int(self.buffer_size, "buffer_size", 1)
         if self.criterion not in _CRITERIA:
             raise ValueError(f"criterion must be one of {_CRITERIA}; got {self.criterion!r}")
 
@@ -390,6 +398,7 @@ class DecisionTreeClassifier(BaseEstimator):
         if X.shape[0] == 0:
             raise ValueError("fit needs at least one sample")
         classes, codes = np.unique(y, return_inverse=True)
+        self._clear_buffer()
         self._grow(X, codes.ravel(), classes)
         return self
 
@@ -498,3 +507,107 @@ class DecisionTreeClassifier(BaseEstimator):
         """
         leaves = self._leaves(X)  # checks fitted state first
         return self.classes_[np.argmax(self.value_[leaves], axis=1)]
+
+
+    #  streaming
+
+    def _clear_buffer(self):
+        self._buffer_X = []
+        self._buffer_y = []
+        self._buffer_n = 0
+
+    @property
+    def buffer_count_(self):
+        """int: samples currently waiting in the buffer."""
+        return getattr(self, "_buffer_n", 0)
+
+    def partial_fit(self, X, y):
+        """Add a chunk to the buffer; retrain once it holds ``buffer_size`` samples.
+
+        Each call appends the chunk to an internal buffer. When the buffer
+        holds at least ``buffer_size`` samples, a new tree is trained from
+        scratch on the buffered data only, and the buffer is cleared. Until
+        then, ``predict`` keeps using the most recently trained tree.
+
+        Parameters
+        ----------
+        X : array_like, shape (n_samples, n_features)
+            New rows; NaN allowed, infinity rejected. An empty chunk is a no-op.
+        y : array_like, shape (n_samples,)
+            Labels of the new rows.
+
+        Returns
+        -------
+        self : DecisionTreeClassifier
+
+        Raises
+        ------
+        TypeError
+            If the chunk's label type (numeric vs string) differs from
+            earlier chunks.
+        ValueError
+            Invalid hyperparameters, mismatched lengths, or a feature count
+            that differs from earlier chunks or from the current tree.
+
+        Notes
+        -----
+        Attributes updated here: ``n_retrains_``, ``n_samples_seen_``,
+        ``last_retrain_seconds_`` and ``retrain_seconds_`` (one entry per
+        retrain).
+
+        Complexity
+        ----------
+        Appending is O(n) per chunk; a retrain costs one ``fit`` on about
+        ``buffer_size`` samples. Memory is O(buffer_size * n_features).
+        """
+        self._validate_params()
+        if not hasattr(self, "n_retrains_"):  # first streaming call
+            self._clear_buffer()
+            self.n_retrains_ = 0
+            self.n_samples_seen_ = 0
+            self.retrain_seconds_ = []
+        X = self._check_X(X)
+        y = check_labels(y)
+        check_same_length(X, y)
+        if X.shape[0] == 0:
+            return self
+        expected = (
+            self._buffer_X[0].shape[1] if self._buffer_X
+            else getattr(self, "n_features_in_", X.shape[1])
+        )
+        if X.shape[1] != expected:
+            raise ValueError(f"X has {X.shape[1]} features; earlier chunks had {expected}")
+        if self._buffer_y and (self._buffer_y[0].dtype.kind in "USO") != (y.dtype.kind in "USO"):
+            raise TypeError("labels must stay all-numeric or all-string across chunks")
+
+        self._buffer_X.append(X)
+        self._buffer_y.append(y)
+        self._buffer_n += X.shape[0]
+        self.n_samples_seen_ += X.shape[0]
+        if self._buffer_n >= self.buffer_size:
+            self._retrain()
+        return self
+
+    def flush(self):
+        """Retrain now on whatever is in the buffer (e.g. at the end of a stream).
+
+        Returns
+        -------
+        self : DecisionTreeClassifier
+            Unchanged if the buffer is empty.
+        """
+        if self.buffer_count_ > 0:
+            self._retrain()
+        return self
+
+    def _retrain(self):
+        X = np.concatenate(self._buffer_X, axis=0)
+        y = np.concatenate(self._buffer_y, axis=0)
+        start = time.perf_counter()
+        classes, codes = np.unique(y, return_inverse=True)
+        self._grow(X, codes.ravel(), classes)
+        elapsed = time.perf_counter() - start
+        self._clear_buffer()
+        self.n_retrains_ += 1
+        self.last_retrain_seconds_ = elapsed
+        self.retrain_seconds_.append(elapsed)
