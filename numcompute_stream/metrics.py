@@ -39,6 +39,17 @@ __all__ = [
 
 _AVERAGES = ("binary", "macro", "micro")
 
+def _label_union(*arrays):
+    """Sorted distinct labels of several arrays.
+
+    For small non-negative integer labels a presence count with np.bincount is
+    O(n); everything else (strings, floats, large ints) uses np.union1d, which
+    sorts.
+    """
+    both = np.concatenate(arrays)
+    if both.dtype.kind in "iu" and both.size and both.min() >= 0 and both.max() <= 4 * both.size:
+        return np.flatnonzero(np.bincount(both)).astype(both.dtype)
+    return np.unique(both)
 
 class StreamingConfusionMatrix:
     """Confusion matrix accumulated over a stream of chunks.
@@ -98,6 +109,9 @@ class StreamingConfusionMatrix:
         self.classes_ = classes
         self._matrix = grown
 
+# Integer labels 0..k-1 are already valid matrix indices (fast path).
+        self._dense = classes.dtype.kind in "iu" and np.array_equal(classes, np.arange(k))
+
     def update(self, y_true, y_pred):
         """Add one chunk of true and predicted labels.
 
@@ -115,23 +129,38 @@ class StreamingConfusionMatrix:
         if np.shape(y_true) == (0,) and np.shape(y_pred) == (0,):
             return self
         y_true, y_pred = _check_label_pair(y_true, y_pred)
-        chunk_classes = np.union1d(y_true, y_pred)
         if self.classes_ is None:
-            self._grow(chunk_classes)
+            self._grow(_label_union(y_true, y_pred))
         else:
-            if (self.classes_.dtype.kind in "USO") != (chunk_classes.dtype.kind in "USO"):
+            if (self.classes_.dtype.kind in "USO") != (y_true.dtype.kind in "USO"):
                 raise TypeError(
-                    f"chunk labels of dtype {chunk_classes.dtype} do not match earlier "
+                    f"chunk labels of dtype {y_true.dtype} do not match earlier "
                     f"labels of dtype {self.classes_.dtype}"
                 )
-            classes = np.union1d(self.classes_, chunk_classes)
-            if classes.shape[0] != self.classes_.shape[0]:
-                self._grow(classes)
-        self._matrix += _batch.confusion_matrix(y_true, y_pred, labels=self.classes_)
+            # Sorting labels (np.union1d) is the expensive step, so only do it
+            # when the chunk actually contains a class we have not seen before.
+            k = self.classes_.shape[0]
+            if self._dense and y_true.dtype.kind in "iu" and y_pred.dtype.kind in "iu":
+                low = min(y_true.min(), y_pred.min())
+                high = max(y_true.max(), y_pred.max())
+                has_new = low < 0 or high >= k
+            else:
+                both = np.concatenate([y_true, y_pred])
+                pos = np.clip(np.searchsorted(self.classes_, both), 0, k - 1)
+                has_new = bool(np.any(self.classes_[pos] != both))
+            if has_new:
+                self._grow(_label_union(self.classes_, y_true, y_pred))
+        k = self.classes_.shape[0]
+        if self._dense and y_true.dtype.kind in "iu" and y_pred.dtype.kind in "iu":
+            t, p = y_true, y_pred
+        else:
+            t, p = np.searchsorted(self.classes_, y_true), np.searchsorted(self.classes_, y_pred)
+        self._matrix += np.bincount(t * k + p, minlength=k * k).reshape(k, k)
         self.n_samples_ += y_true.shape[0]
         self.n_chunks_ += 1
         return self
 
+    
     def _require_data(self):
         if self.n_samples_ == 0:
             raise ValueError(f"{type(self).__name__} has no samples yet; call update first")

@@ -1,0 +1,13 @@
+operation,n,loop_s,vectorised_s,speedup
+best_split (gini),200,0.0281321,0.0006835,41.1589
+best_split (gini),500,0.0646118,0.0010839,59.6105
+best_split (gini),1000,0.084209,0.0016588,50.765
+tree predict (depth 8),1000,0.0030755,0.000236,13.0318
+StreamingStats (10 chunks),1000,7.32001e-05,0.000396,0.184849
+confusion matrix (10 chunks),1000,5.27001e-05,9.46999e-05,0.556495
+tree predict (depth 8),10000,0.0327685,0.001367,23.9711
+StreamingStats (10 chunks),10000,0.0007386,0.0004549,1.62365
+confusion matrix (10 chunks),10000,0.0004993,0.0001264,3.95016
+tree predict (depth 8),100000,0.38766,0.0287252,13.4955
+StreamingStats (10 chunks),100000,0.007591,0.0010777,7.0437
+confusion matrix (10 chunks),100000,0.0050756,0.0005214,9.73456
