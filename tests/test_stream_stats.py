@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from numcompute_stream.stats import StreamingStats, update_stats
+from numcompute_stream.stats import StreamingHistogram, StreamingStats, update_stats
 
 
 def _stream(X, sizes):
@@ -122,3 +122,60 @@ def test_errors():
         update_stats([1.0], state="nope")
     with pytest.raises(ValueError, match="cannot merge"):
         s.merge(StreamingStats().update([1.0]))
+
+
+#  StreamingHistogram
+
+
+def test_histogram_chunks_match_numpy_histogram():
+    x = np.random.default_rng(42).uniform(0, 10, size=5000)
+    h = StreamingHistogram(bins=20, range=(0, 10))
+    for chunk in np.array_split(x, 7):
+        h.update(chunk)
+    expected, _ = np.histogram(x, bins=20, range=(0, 10))
+    np.testing.assert_array_equal(h.counts, expected)
+    assert h.total == 5000 and h.underflow == 0 and h.overflow == 0
+
+
+def test_histogram_edges_nans_and_out_of_range():
+    h = StreamingHistogram(bins=[0.0, 1.0, 2.0])
+    h.update([0.0, 1.0, 2.0, np.nan, -5.0, 9.0])
+    np.testing.assert_array_equal(h.counts, [1, 2])  # top edge 2.0 is in the last bin
+    assert h.underflow == 1 and h.overflow == 1
+
+
+def test_sliding_window_keeps_only_recent_chunks():
+    h = StreamingHistogram(bins=2, range=(0, 2), window=2)
+    h.update([0.5]).update([1.5, 1.5]).update([1.5])
+    np.testing.assert_array_equal(h.counts, [0, 3])  # the first chunk dropped out
+    assert h.n_chunks_ == 3
+
+
+def test_histogram_quantiles_close_to_exact():
+    x = np.random.default_rng(42).normal(50, 10, size=20_000)
+    h = StreamingHistogram(bins=200, range=(0, 100))
+    for chunk in np.array_split(x, 10):
+        h.update(chunk)
+    q = [0.1, 0.25, 0.5, 0.75, 0.9]
+    bin_width = 100 / 200
+    np.testing.assert_allclose(h.quantile(q), np.quantile(x, q), atol=bin_width)
+
+
+def test_quantile_extremes_and_empty():
+    h = StreamingHistogram(bins=4, range=(0, 4))
+    assert np.isnan(h.quantile(0.5))
+    h.update([1.2, 1.7, 2.5])
+    assert h.quantile(0.0) == 1.0  # lower edge of the first non-empty bin
+    assert h.quantile(1.0) == 3.0  # upper edge of the last non-empty bin
+    assert h.quantile([0.5]).shape == (1,)
+
+
+def test_histogram_errors():
+    with pytest.raises(ValueError, match="range"):
+        StreamingHistogram(bins=5)
+    with pytest.raises(ValueError, match="strictly increasing"):
+        StreamingHistogram(bins=[0, 2, 1])
+    with pytest.raises(ValueError, match="window"):
+        StreamingHistogram(bins=3, range=(0, 1), window=0)
+    with pytest.raises(ValueError, match="within"):
+        StreamingHistogram(bins=3, range=(0, 1)).quantile(1.5)

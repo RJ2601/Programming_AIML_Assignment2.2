@@ -14,17 +14,23 @@ form of Welford's algorithm:
 This is numerically stable (no ``sum(x**2) - n * mean**2`` cancellation), and
 the result does not depend on how the data was split into chunks.
 
+``StreamingHistogram`` counts values into fixed bins chunk by chunk, either
+over the whole stream or over a sliding window of the most recent chunks, and
+answers quantile queries from those counts.
+
 Axis convention: a chunk has shape ``(n_samples, n_features)`` and statistics
 are always taken along axis 0, one value per column. A 1-D chunk is treated as
 a single column. NaNs are ignored per column, so every column keeps its own
 count.
 """
 
+from collections import deque
+
 import numpy as np
 
 from numcompute.utils import check_array
 
-__all__ = ["StreamingStats", "update_stats"]
+__all__ = ["StreamingStats", "update_stats", "StreamingHistogram"]
 
 
 def _as_chunk(X_chunk):
@@ -288,3 +294,188 @@ def update_stats(X_chunk, state=None, ddof=0):
     elif not isinstance(state, StreamingStats):
         raise TypeError(f"state must be a StreamingStats; got {type(state).__name__}")
     return state.update(X_chunk)
+
+class StreamingHistogram:
+    """Fixed-bin histogram of a 1-D stream, with optional sliding window.
+
+    Bin edges are fixed when the histogram is created, so chunks can be
+    counted independently and simply added up. Values outside the edges are
+    counted separately as ``underflow`` / ``overflow`` rather than dropped
+    silently. NaNs are ignored.
+
+    Parameters
+    ----------
+    bins : int or array_like, default 10
+        Number of equal-width bins over ``range``, or explicit strictly
+        increasing edges of shape (n_bins + 1,).
+    range : tuple of (float, float), optional
+        ``(low, high)`` for integer ``bins``. Required when ``bins`` is an int.
+    window : int, optional
+        If given, only the most recent ``window`` chunks are counted (older
+        chunks drop out automatically). None counts the whole stream.
+
+    Attributes
+    ----------
+    edges : ndarray, shape (n_bins + 1,)
+        Bin edges. Bin i covers ``[edges[i], edges[i+1])``; the last bin also
+        includes its right edge.
+
+    Raises
+    ------
+    ValueError
+        If ``bins``/``range`` are invalid or ``window`` is not a positive int.
+
+    Complexity
+    ----------
+    ``update`` is O(n log b) for n values and b bins (binary search per value);
+    memory is O(b) without a window and O(window * b) with one.
+
+    Examples
+    --------
+    >>> h = StreamingHistogram(bins=4, range=(0, 4))
+    >>> _ = h.update([0.5, 1.5, 1.5, 3.9])
+    >>> h.counts
+    array([1, 2, 0, 1])
+    >>> float(h.quantile(0.5))
+    1.5
+    """
+
+    def __init__(self, bins=10, range=None, window=None):
+        if isinstance(bins, (int, np.integer)) and not isinstance(bins, bool):
+            if bins < 1:
+                raise ValueError(f"bins must be at least 1; got {bins}")
+            if range is None:
+                raise ValueError("range=(low, high) is required when bins is an integer")
+            low, high = (float(v) for v in range)
+            if not (np.isfinite(low) and np.isfinite(high) and low < high):
+                raise ValueError(f"range must be finite with low < high; got {range}")
+            edges = np.linspace(low, high, int(bins) + 1)
+        else:
+            edges = check_array(bins, dtype=np.float64, allow_nan=False, allow_inf=False)
+            if edges.ndim != 1 or edges.shape[0] < 2 or np.any(np.diff(edges) <= 0):
+                raise ValueError("explicit bins must be a 1-D strictly increasing array of edges")
+        if window is not None and (
+            isinstance(window, bool) or not isinstance(window, (int, np.integer)) or window < 1
+        ):
+            raise ValueError(f"window must be a positive integer or None; got {window!r}")
+        self.edges = edges
+        self.window = None if window is None else int(window)
+        self.reset()
+
+    def reset(self):
+        """Clear all counts and return self."""
+        n_bins = self.edges.shape[0] - 1
+        self._total = np.zeros(n_bins + 2, dtype=np.int64)  # [underflow, bins..., overflow]
+        self._recent = deque()
+        self.n_chunks_ = 0
+        return self
+
+    def _count_chunk(self, values):
+        """Counts for one chunk as [underflow, bin_0, ..., bin_{b-1}, overflow]."""
+        n_bins = self.edges.shape[0] - 1
+        # side="right" puts x == edges[i] into bin i; the top edge belongs to the last bin.
+        idx = np.searchsorted(self.edges, values, side="right")
+        idx[values == self.edges[-1]] = n_bins
+        return np.bincount(idx, minlength=n_bins + 2)
+
+    def update(self, x_chunk):
+        """Add one chunk of values.
+
+        Parameters
+        ----------
+        x_chunk : array_like
+            Values of any shape; they are flattened. NaNs are ignored and
+            infinities are rejected.
+
+        Returns
+        -------
+        self : StreamingHistogram
+
+        Raises
+        ------
+        TypeError
+            If the chunk is not real numeric.
+        ValueError
+            If the chunk contains infinity.
+        """
+        values = check_array(x_chunk, dtype=np.float64, allow_inf=False).ravel()
+        values = values[~np.isnan(values)]
+        chunk_counts = self._count_chunk(values)
+        self._total += chunk_counts
+        self.n_chunks_ += 1
+        if self.window is not None:
+            self._recent.append(chunk_counts)
+            if len(self._recent) > self.window:
+                self._total -= self._recent.popleft()
+        return self
+
+    @property
+    def counts(self):
+        """ndarray of int64, shape (n_bins,): in-range counts in the current window."""
+        return self._total[1:-1].copy()
+
+    @property
+    def underflow(self):
+        """int: values below ``edges[0]`` in the current window."""
+        return int(self._total[0])
+
+    @property
+    def overflow(self):
+        """int: values above ``edges[-1]`` in the current window."""
+        return int(self._total[-1])
+
+    @property
+    def total(self):
+        """int: in-range values counted in the current window."""
+        return int(self._total[1:-1].sum())
+
+    def quantile(self, q):
+        """Approximate quantile(s) of the in-range values.
+
+        The bin holding the target rank is found from the cumulative counts,
+        then the value is linearly interpolated inside that bin, assuming its
+        values are spread evenly. The error is at most one bin width.
+
+        Parameters
+        ----------
+        q : float or array_like
+            Probabilities in [0, 1].
+
+        Returns
+        -------
+        values : float64 scalar or ndarray, same shape as q
+            NaN if no in-range values have been counted.
+
+        Raises
+        ------
+        ValueError
+            If any q is NaN or outside [0, 1].
+
+        Complexity
+        ----------
+        O(b + m log b) for b bins and m probabilities.
+        """
+        q_arr = check_array(np.atleast_1d(q), dtype=np.float64, allow_nan=False)
+        if np.any((q_arr < 0) | (q_arr > 1)):
+            raise ValueError("q must be within [0, 1]")
+        counts = self._total[1:-1].astype(np.float64)
+        total = counts.sum()
+        if total == 0:
+            out = np.full(q_arr.shape, np.nan)
+        else:
+            cdf = np.cumsum(counts)
+            target = q_arr * total
+            idx = np.searchsorted(cdf, target, side="left")
+            idx = np.where(target == 0, np.flatnonzero(counts)[0], idx)
+            idx = np.minimum(idx, counts.shape[0] - 1)
+            before = cdf[idx] - counts[idx]
+            frac = np.clip((target - before) / counts[idx], 0.0, 1.0)
+            left, width = self.edges[idx], np.diff(self.edges)[idx]
+            out = left + frac * width
+        return out.reshape(np.shape(q)) if np.ndim(q) else out[0]
+
+    def __repr__(self):
+        return (
+            f"StreamingHistogram(n_bins={self.edges.shape[0] - 1}, window={self.window}, "
+            f"total={self.total})"
+        )
